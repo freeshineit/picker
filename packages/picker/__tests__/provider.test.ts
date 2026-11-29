@@ -84,4 +84,43 @@ describe("PickerProvider", () => {
     expect(picker1.open).toBe(true);
     expect(picker2.open).toBe(false);
   });
+
+  test("provider 挂载到 globalThis，多份打包副本共享同一实例", () => {
+    expect((globalThis as any).__SKAX_PICKER_PROVIDER__).toBe(pickerProvider);
+  });
+
+  test("模块重新加载时复用 globalThis 上已有的 provider", () => {
+    jest.isolateModules(() => {
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const reloaded = require("../src/provider").default;
+      expect(reloaded).toBe(pickerProvider);
+    });
+  });
+
+  test("globalThis 上没有 provider 时创建新实例并写回", () => {
+    const saved = (globalThis as any).__SKAX_PICKER_PROVIDER__;
+    delete (globalThis as any).__SKAX_PICKER_PROVIDER__;
+    try {
+      jest.isolateModules(() => {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const fresh = require("../src/provider").default;
+        expect(fresh).not.toBe(pickerProvider);
+        expect((globalThis as any).__SKAX_PICKER_PROVIDER__).toBe(fresh);
+      });
+    } finally {
+      (globalThis as any).__SKAX_PICKER_PROVIDER__ = saved;
+    }
+  });
+
+  test("closeOther 应跳过空项，且点击弹层内部不关闭该 picker", () => {
+    const picker = createPicker(container, { open: true });
+    jest.runAllTimers();
+    pickerProvider.pickers.push(null as unknown as Picker);
+
+    const event = new MouseEvent("click", { bubbles: true });
+    Object.defineProperty(event, "target", { value: picker.$body });
+    expect(() => pickerProvider.closeOther(event)).not.toThrow();
+    expect(picker.open).toBe(true);
+    pickerProvider.pickers = pickerProvider.pickers.filter(Boolean);
+  });
 });

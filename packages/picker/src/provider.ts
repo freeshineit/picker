@@ -1,11 +1,13 @@
 import type Picker from ".";
+import { isEventInside } from "./utils";
+
+/** 全局共享 provider 的 key */
+const PROVIDER_KEY = "__SKAX_PICKER_PROVIDER__";
 
 /**
  * PickerProvider 单例类
  */
 class PickerProvider {
-  private static instance: PickerProvider;
-
   pickers: Picker[] = [];
   private constructor() {
     // Private constructor to prevent instantiation
@@ -16,10 +18,11 @@ class PickerProvider {
    * @returns Picker 实例
    */
   public static getInstance(): PickerProvider {
-    if (!PickerProvider.instance) {
-      PickerProvider.instance = new PickerProvider();
-    }
-    return PickerProvider.instance;
+    // 挂到 globalThis 上：同一页面被打包进多份 picker（如微前端、多版本依赖）时共享同一个 provider，
+    // 否则不同副本的 picker 之间 closeOther 互相看不到
+    const g = globalThis as unknown as Record<string, PickerProvider | undefined>;
+    if (!g[PROVIDER_KEY]) g[PROVIDER_KEY] = new PickerProvider();
+    return g[PROVIDER_KEY]!;
   }
 
   /**
@@ -49,7 +52,7 @@ class PickerProvider {
    */
   public closeOther(e: Event) {
     for (const p of this.pickers) {
-      if (p && !(e.target === p.$container || p.$container?.contains?.(e.target as Element) || e.target === p.$wrapperContent || p.$wrapperContent?.contains?.(e.target as Element))) {
+      if (p && !isEventInside(e, p.$container, p.$wrapperContent)) {
         p.open = false;
       }
     }

@@ -1,4 +1,5 @@
 import pickerProvider from "./provider";
+import { isEventInside } from "./utils";
 
 /**
  * picker 位置
@@ -145,6 +146,11 @@ class Picker {
   private _timer: number | null = null;
   /** 是否已销毁 */
   private _destroyed = false;
+  /** 当前实例是否持有 body 滚动锁（移动端） */
+  _bodyScrollLocked = false;
+  /** 位置计算帧 id */
+  private _rafId: number | null = null;
+  private _rafIsTimeout = false;
 
   // prettier-ignore
   /**
@@ -155,8 +161,19 @@ class Picker {
    * - `isMobile`: 是否为移动端，默认为 false。
    */
   constructor(container: HTMLElement | (() => HTMLElement) | null, options: Partial<PickerOptions>) {
+    // 过滤值为 undefined 的配置项：避免 { placement: undefined } 之类覆盖默认值（React 等封装常透传 undefined props）
+    const definedOptions: Partial<PickerOptions> = {};
+    Object.keys(options || {}).forEach((key) => {
+      const value = (options as Record<string, unknown>)[key];
+      if (value !== undefined) (definedOptions as Record<string, unknown>)[key] = value;
+    });
     // prettier-ignore
-    this._options = Object.assign({}, __$PICKER_DEFAULT_OPTIONS$__, options || {}) as Required<PickerOptions>;
+    this._options = Object.assign({}, __$PICKER_DEFAULT_OPTIONS$__, definedOptions) as Required<PickerOptions>;
+    // 非法 placement 回退为默认值，避免生成无效类名并按"底部居中"错误定位
+    if (!_$PICKER_PLACEMENT$_.includes(this._options.placement)) {
+      console.warn(`${this._options.placement} is not a valid placement`);
+      this._options.placement = __$PICKER_DEFAULT_OPTIONS$__.placement as PickerPlacement;
+    }
     // 移动端模式强制使用 click 触发
     if (this._options.isMobile) this._options.trigger = "click";
     pickerProvider.add(this);
@@ -167,15 +184,18 @@ class Picker {
     this.$wrapperContent = document.createElement("div");
     this._initContentStyle();
 
+    let popupContainer: HTMLElement | null | undefined = null;
     if (typeof this._options.getPopupContainer === "function") {
-      this._$popupContainer = this._options.getPopupContainer();
-    } else {
-      this._$popupContainer = document.body;
+      popupContainer = this._options.getPopupContainer();
     }
-    if (["INPUT", "CANVAS", "VIDEO", "IMG"].includes(this._$popupContainer?.tagName)) {
+    if (!popupContainer || typeof popupContainer.appendChild !== "function") {
+      // getPopupContainer 返回 null/undefined（如 React ref 尚未挂载）时回退到 body，避免 getComputedStyle(null) 抛错
+      popupContainer = document.body;
+    } else if (["INPUT", "CANVAS", "VIDEO", "IMG"].includes(popupContainer.tagName)) {
       console.warn("popup container node does not support child elements, default body!");
-      this._$popupContainer = document.body;
+      popupContainer = document.body;
     }
+    this._$popupContainer = popupContainer;
     // 仅在挂载容器为 static 时设置定位上下文，避免覆盖 absolute / fixed / sticky
     if (this._$popupContainer !== document.body) {
       const popupPosition = window.getComputedStyle(this._$popupContainer).position;
@@ -183,7 +203,7 @@ class Picker {
         this._$popupContainer.style.position = "relative";
       }
     }
-    this._$popupContainer?.appendChild(this.$wrapperContent);
+    this._$popupContainer.appendChild(this.$wrapperContent);
 
     this._onContentClick = this._onContentClick.bind(this);
     this._onShow = this._onShow.bind(this);
@@ -210,9 +230,11 @@ class Picker {
 
   set open(open: boolean) {
     if (this._disabled || this._destroyed) return;
+    open = !!open;
 
-    if (this._open !== !!open) {
+    if (this._open !== open) {
       this._animationTimerClear();
+      this._cancelPlacementFrame();
       if (this._timer) {
         clearTimeout(this._timer);
         this._timer = null;
@@ -221,18 +243,16 @@ class Picker {
       if (open) {
         // prettier-ignore
         this._timer = window.setTimeout(() => {
-            if (!this.$wrapperContent) return
+            this._timer = null;
             this.$wrapperContent.style.display = "inline-flex";
             this.$wrapperContent.style.pointerEvents = "";
             // prettier-ignore
-            if (this._options.isMobile) document.body.classList.add(`${_$PICKER_PREFIX_CLS$_}-body-noscroll`);
+            if (this._options.isMobile) this._lockBodyScroll();
             this._animationTimer = window.setTimeout(() => {
               this._animationTimerClear();
               this.$wrapperContent.style.opacity = "1";
             }, 0);
-            requestAnimationFrame(() => {
-              this._setPlacement();
-            });
+            this._requestPlacementFrame();
             this._OpenChange = open;
             this._onOpenChange(open);
           },
@@ -242,11 +262,11 @@ class Picker {
       } else {
         // prettier-ignore
         this._timer = window.setTimeout(() => {
-          if (!this.$wrapperContent) return
+          this._timer = null;
             this.$wrapperContent.style.opacity = "0";
             this.$wrapperContent.style.pointerEvents = "none";
             // prettier-ignore
-            if (this._options.isMobile) document.body.classList.remove(`${_$PICKER_PREFIX_CLS$_}-body-noscroll`);
+            if (this._options.isMobile) this._unlockBodyScroll();
             this._animationTimer = window.setTimeout(() => {
               this._animationTimerClear();
               this.$wrapperContent.style.display = "none";
@@ -259,14 +279,15 @@ class Picker {
         );
       }
 
+      // 目标状态与最近一次已生效的状态一致（例如 hover 快速移出又移入），直接取消待执行的切换
+      // 但上面已清掉动画定时器 / 定位帧，需要把样式恢复到该状态的最终值，否则会停在中间态
       if (this._OpenChange === open) {
-        if (this._timer) {
-          clearTimeout(this._timer);
-          this._timer = null;
-        }
+        clearTimeout(this._timer!);
+        this._timer = null;
+        this._applyVisibleStyle(open);
       }
 
-      this._open = !!open;
+      this._open = open;
     }
   }
 
@@ -285,7 +306,10 @@ class Picker {
 
   set disabled(disabled: boolean) {
     if (this._destroyed) return;
+    disabled = !!disabled;
     if (disabled) {
+      // 先关闭再禁用：否则禁用后 open setter / _onHide 都会被拦截，弹层将无法关闭
+      if (this._open) this.open = false;
       this.$container?.classList?.add?.(`${_$PICKER_PREFIX_CLS$_}-disabled`);
     } else {
       this.$container?.classList?.remove?.(`${_$PICKER_PREFIX_CLS$_}-disabled`);
@@ -310,8 +334,9 @@ class Picker {
     if (this._disabled || this._destroyed) return;
     if (_$PICKER_PLACEMENT$_.includes(placement)) {
       this._options.placement = placement;
-      this.$wrapperContent.classList.forEach((cls) => {
-        if (cls.includes(`${_$PICKER_PREFIX_CLS$_}-placement-`)) {
+      // 先拷贝再删除：边遍历边修改实时 DOMTokenList 会跳过元素
+      Array.from(this.$wrapperContent.classList).forEach((cls) => {
+        if (cls.startsWith(`${_$PICKER_PREFIX_CLS$_}-placement-`)) {
           this.$wrapperContent.classList.remove(cls);
         }
       });
@@ -334,6 +359,7 @@ class Picker {
     this._destroyed = true;
 
     this._animationTimerClear();
+    this._cancelPlacementFrame();
     if (this._timer) {
       clearTimeout(this._timer);
       this._timer = null;
@@ -385,10 +411,81 @@ class Picker {
   }
 
   /**
+   * 恢复到已生效状态的最终样式（用于取消待执行的切换时）
+   * - open：可见、可交互，并补一次定位（定位帧可能已被取消）
+   * - close：透明、不可交互，等淡出动画结束后再隐藏（display:none 的定时器可能已被取消）
+   * @param open - 已生效的展开状态
+   */
+  private _applyVisibleStyle(open: boolean) {
+    const style = this.$wrapperContent.style;
+    if (open) {
+      style.display = "inline-flex";
+      style.pointerEvents = "";
+      style.opacity = "1";
+      this._requestPlacementFrame();
+    } else {
+      style.opacity = "0";
+      style.pointerEvents = "none";
+      this._animationTimer = window.setTimeout(() => {
+        this._animationTimerClear();
+        this.$wrapperContent.style.display = "none";
+      }, 301);
+    }
+  }
+
+  /**
+   * 下一帧计算位置（等待 display 生效后才能拿到弹层尺寸）
+   * 不支持 requestAnimationFrame 的环境回退为 setTimeout
+   */
+  private _requestPlacementFrame() {
+    this._cancelPlacementFrame();
+    const run = () => {
+      this._rafId = null;
+      this._setPlacement();
+    };
+    if (typeof window.requestAnimationFrame === "function") {
+      this._rafId = window.requestAnimationFrame(run);
+      this._rafIsTimeout = false;
+    } else {
+      this._rafId = window.setTimeout(run, 16);
+      this._rafIsTimeout = true;
+    }
+  }
+
+  /**
+   * 取消尚未执行的位置计算帧
+   */
+  private _cancelPlacementFrame() {
+    if (this._rafId === null) return;
+    if (this._rafIsTimeout) clearTimeout(this._rafId);
+    else window.cancelAnimationFrame?.(this._rafId);
+    this._rafId = null;
+  }
+
+  /**
+   * 锁定 body 滚动（移动端）
+   */
+  private _lockBodyScroll() {
+    this._bodyScrollLocked = true;
+    document.body.classList.add(`${_$PICKER_PREFIX_CLS$_}-body-noscroll`);
+  }
+
+  /**
+   * 解除 body 滚动锁定（移动端）
+   * 多个移动端 picker 共享同一个 body 类名，只有当没有其他实例持有锁时才真正移除
+   */
+  private _unlockBodyScroll() {
+    if (!this._bodyScrollLocked) return;
+    this._bodyScrollLocked = false;
+    const stillLocked = pickerProvider.pickers.some((p) => p !== this && p._bodyScrollLocked);
+    if (!stillLocked) document.body.classList.remove(`${_$PICKER_PREFIX_CLS$_}-body-noscroll`);
+  }
+
+  /**
    * 移除html
    */
   private _removeHtml() {
-    this.$wrapperContent?.removeEventListener("click", this._onContentClick);
+    this.$wrapperContent.removeEventListener("click", this._onContentClick);
     this.$container?.removeEventListener?.("click", this._onContentClick);
     if (this._options.trigger === "click") this.$container?.removeEventListener?.("click", this._onContainerClick);
     if (this._options.trigger === "hover") {
@@ -396,8 +493,8 @@ class Picker {
       this.$container?.removeEventListener?.("mouseover", this._onShow);
       this.$container?.removeEventListener?.("mouseleave", this._onHide);
       // prettier-ignore
-      this.$wrapperContent?.removeEventListener("mouseenter", this._onWrapperShow);
-      this.$wrapperContent?.removeEventListener("mouseleave", this._onHide);
+      this.$wrapperContent.removeEventListener("mouseenter", this._onWrapperShow);
+      this.$wrapperContent.removeEventListener("mouseleave", this._onHide);
     }
     if (!this._options.isMobile) {
       window.removeEventListener("blur", this._onHide);
@@ -411,12 +508,10 @@ class Picker {
       this._$mask.remove();
       this._$mask = null!;
     }
-    if (this._options.isMobile) document.body.classList.remove(`${_$PICKER_PREFIX_CLS$_}-body-noscroll`);
+    if (this._options.isMobile) this._unlockBodyScroll();
 
-    if (this.$wrapperContent) {
-      this.$wrapperContent.remove();
-      this.$wrapperContent = null!;
-    }
+    this.$wrapperContent.remove();
+    this.$wrapperContent = null!;
     this.$body = null!;
   }
 
@@ -450,7 +545,7 @@ class Picker {
   private _setPlacement() {
     if (!this._open || this._options.isMobile || !this.$container || !this.$wrapperContent) return;
 
-    const $containerRect = this.$container?.getBoundingClientRect?.();
+    const $containerRect = this.$container.getBoundingClientRect();
     const $popupContainerRect = this._$popupContainer.getBoundingClientRect();
 
     // getBoundingClientRect 返回 border-box 尺寸（含 border），用于位置计算更准确
@@ -465,9 +560,9 @@ class Picker {
     // 绝对定位的子元素是相对于挂载容器的 padding box 定位的，
     // 而 getBoundingClientRect 返回的是 border box（含 border），
     // 因此需要减去挂载容器的 border 宽度做坐标换算
-    const popupContainerStyle = window.getComputedStyle?.(this._$popupContainer);
-    const popupBorderLeft = parseFloat(popupContainerStyle?.borderLeftWidth || "0") || 0;
-    const popupBorderTop = parseFloat(popupContainerStyle?.borderTopWidth || "0") || 0;
+    const popupContainerStyle = window.getComputedStyle(this._$popupContainer);
+    const popupBorderLeft = parseFloat(popupContainerStyle.borderLeftWidth) || 0;
+    const popupBorderTop = parseFloat(popupContainerStyle.borderTopWidth) || 0;
 
     // 挂载容器 padding box（绝对定位原点）在视口中的位置
     const popupPaddingEdgeLeft = Math.ceil($popupContainerRect.left) + popupBorderLeft;
@@ -543,22 +638,23 @@ class Picker {
     const nextLeft = clampedAbsLeft - popupPaddingEdgeLeft;
     const nextTop = clampedAbsTop - popupPaddingEdgeTop;
 
-    this.$wrapperContent.style.cssText += `
-      left: ${nextLeft}px;
-      top: ${nextTop}px;
-      z-index:${this._options.zIndex};
-    `;
+    // 直接写入单个属性：避免 cssText 字符串拼接带来的整段样式重新解析
+    const style = this.$wrapperContent.style;
+    style.left = `${nextLeft}px`;
+    style.top = `${nextTop}px`;
+    style.zIndex = `${this._options.zIndex}`;
   }
 
   /**
    * 初始化内容样式
    */
   private _initContentStyle() {
-    if (!this.$wrapperContent) return;
     // prettier-ignore
     this.$wrapperContent.classList.add(`${_$PICKER_PREFIX_CLS$_}`,`${_$PICKER_PREFIX_CLS$_}-wrapper`, `${_$PICKER_PREFIX_CLS$_}-placement-${this._options.placement}`);
     // 提升优先级
     this.$wrapperContent.style.display = "none";
+    // 初始化即写入 z-index：移动端不走 _setPlacement，否则 zIndex 配置永远不生效
+    this.$wrapperContent.style.zIndex = `${this._options.zIndex}`;
     if (this._options.isMobile) {
       this.$wrapperContent.classList.add(`${_$PICKER_PREFIX_CLS$_}-mobile`);
       this._$mask = document.createElement("div");
@@ -572,14 +668,12 @@ class Picker {
     if (typeof this._options.content === "string") {
       this.innerHTML(this._options.content);
     } else if (typeof this._options.content === "function") {
-      this.innerHTML(this._options.content?.());
+      this.innerHTML(this._options.content());
     }
     if (typeof this._options.wrapClassName === "string") {
-      try {
-        this.$wrapperContent?.classList.add(...this._options.wrapClassName.split(" "));
-      } catch (_error) {
-        //
-      }
+      // 按任意空白切分并过滤空串：classList.add("") 会抛 SyntaxError 导致所有类名都加不上
+      const classNames = this._options.wrapClassName.split(/\s+/).filter(Boolean);
+      if (classNames.length) this.$wrapperContent.classList.add(...classNames);
     }
   }
 
@@ -621,9 +715,8 @@ class Picker {
    * @returns
    */
   protected _onContainerClick(event: Event) {
-    if (this._disabled) return;
-    // wrapper contain
-    const contain = this.$wrapperContent?.contains?.(event.target as HTMLElement) || this.$wrapperContent === event.target;
+    // disabled 状态由 open setter 统一拦截
+    const contain = isEventInside(event, this.$wrapperContent);
     // open 状态下触发关闭
     if (this._options.triggerClose && this._options.trigger === "click" && !contain) {
       this.open = !this.open;
@@ -636,15 +729,13 @@ class Picker {
    * 显示事件
    */
   protected _onShow() {
-    if (this._disabled) return;
     this.open = true;
   }
 
   /**
-   * $wrapperContent 显示事件（输入进入前 为 false 阻止设置为 true）
+   * $wrapperContent 显示事件（鼠标从触发节点移入弹层时，取消待执行的关闭）
    */
   private _onWrapperShow() {
-    if (this._disabled) return;
     this._onShow();
   }
 
@@ -652,8 +743,9 @@ class Picker {
    * 隐藏事件
    */
   protected _onHide(e?: Event) {
-    if (!this._open || this._disabled) return;
-    if (e?.target === this._$mask) e?.stopPropagation();
+    // disabled 时弹层必然已关闭（设置 disabled=true 会先关闭），因此只需判断 _open
+    if (!this._open) return;
+    if (e && e.target === this._$mask) e.stopPropagation();
     this.open = false;
   }
 
@@ -662,13 +754,7 @@ class Picker {
    * @param event - 鼠标点击事件
    */
   private _onDocumentClick(event: Event) {
-    if (!(
-      this.$wrapperContent.contains(event.target as HTMLElement) ||
-      this.$wrapperContent === event.target ||
-      this.$container?.contains(event.target as HTMLElement) ||
-      this.$container === event.target
-    )) {
-      if (this._disabled) return;
+    if (!isEventInside(event, this.$wrapperContent, this.$container)) {
       this._onHide();
     }
   }

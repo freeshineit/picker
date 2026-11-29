@@ -50,6 +50,16 @@ pnpm test:coverage
 
 - `main.test.ts` - 主入口文件的测试
 
+- `robustness.test.ts` - 健壮性补充测试
+  - undefined 配置项、wrapClassName 空白、getPopupContainer 返回 null
+  - disabled 时先关闭弹层
+  - rAF / 定时器取消（含无 rAF 环境回退）
+  - 多个移动端 picker 共享 body 滚动锁
+  - 销毁后无监听 / DOM / provider 残留
+  - 点击内部节点后重新渲染不误关闭
+
+- `utils.test.ts` - `isEventInside` 工具函数（composedPath、Shadow DOM、回退逻辑）
+
 ## 测试覆盖率
 
 运行 `pnpm test:coverage` 后，可以在以下位置查看覆盖率报告：
